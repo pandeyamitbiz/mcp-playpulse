@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -11,7 +11,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from playpulse import __version__
-from playpulse.auth import provider_from_settings
+from playpulse.admob import AdMobClient, default_range, parse_date
+from playpulse.auth import ADMOB_SCOPES, AuthorizedUserFileProvider, provider_from_settings
 from playpulse.config import Settings
 from playpulse.google_http import GoogleHttp, PlayPulseError
 from playpulse.publisher import PublisherClient, summarize_reviews
@@ -29,6 +30,10 @@ Play Pulse reads a developer's Google Play Console data. It never changes anythi
 - Reviews: get_reviews only sees reviews written or edited in the last 7 days.
 - Installs and earnings come from monthly report files that run a few days behind; earnings for a
   month appear early in the following month.
+- AdMob (ad revenue): admob_list_apps, then get_admob_earnings for earnings, impressions, eCPM and
+  match rate by app, ad unit, country, format or date, and get_admob_mediation_report to compare ad
+  sources. AdMob money is in the account currency; recent days are estimates and can still change.
+  Prefer one report grouped by several dimensions over many small calls (AdMob has rate limits).
 """
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
@@ -55,7 +60,12 @@ def _status(value: float | None, threshold: float) -> str:
     return "ok"
 
 
-def build_server(publisher: PublisherClient, reporting: ReportingClient, bucket: ReportsBucket) -> MCPServer:
+def build_server(
+    publisher: PublisherClient,
+    reporting: ReportingClient,
+    bucket: ReportsBucket,
+    admob: AdMobClient | None = None,
+) -> MCPServer:
     mcp = MCPServer("Play Pulse", instructions=INSTRUCTIONS, version=__version__)
 
     def tool(**kw):
@@ -270,17 +280,146 @@ def build_server(publisher: PublisherClient, reporting: ReportingClient, bucket:
         files = bucket.list_files(prefix=prefix, limit=limit)
         return {"bucket": bucket.bucket, "count": len(files), "files": files}
 
+    if admob is not None:
+        _register_admob_tools(tool, admob)
+
     return mcp
+
+
+GROUP_BY_HELP = "date, week, month, app, ad_unit, country, format, platform, app_version_name, mobile_os_version, gma_sdk_version"
+
+
+def _register_admob_tools(tool, admob: AdMobClient) -> None:
+    @tool()
+    def admob_list_apps(include_ad_units: bool = False) -> dict:
+        """List the AdMob account's apps (AdMob app id, name, platform, linked package name) and,
+        optionally, every ad unit with its format."""
+        out: dict[str, Any] = {"account": admob.account, "apps": admob.apps()}
+        if include_ad_units:
+            out["ad_units"] = admob.ad_units()
+        return out
+
+    @tool()
+    def get_admob_earnings(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        group_by: list[str] | None = None,
+        apps: list[str] | None = None,
+        countries: list[str] | None = None,
+        ad_unit_ids: list[str] | None = None,
+        max_rows: int = 500,
+    ) -> dict:
+        """AdMob network report: estimated earnings, impressions, clicks, eCPM, match rate and show rate.
+
+        start_date / end_date: YYYY-MM-DD; default is the last 7 full days.
+        group_by: any of date, week, month, app, ad_unit, country, format, platform,
+          app_version_name, mobile_os_version, gma_sdk_version (default ["app"]). Use at most one of
+          date / week / month. ad_unit includes app automatically.
+        apps: AdMob app ids (ca-app-pub-...~...) or Android package names to filter on.
+        countries: two-letter codes such as ["IN", "US"].
+        Rows are sorted by date, then by earnings."""
+        start_default, end_default = default_range(7)
+        start = parse_date(start_date, start_default)
+        end = parse_date(end_date, end_default if not start_date else max(start, end_default))
+        return admob.report(
+            "network", start, end, [g.upper() for g in (group_by or ["app"])],
+            app_ids=admob.resolve_app_ids(apps), countries=countries, ad_unit_ids=ad_unit_ids, max_rows=max_rows,
+        )
+
+    @tool()
+    def get_admob_mediation_report(
+        start_date: str | None = None,
+        end_date: str | None = None,
+        group_by: list[str] | None = None,
+        apps: list[str] | None = None,
+        countries: list[str] | None = None,
+        max_rows: int = 500,
+    ) -> dict:
+        """AdMob mediation report: earnings, impressions, observed eCPM and match rate per ad source
+        (AdMob Network, Meta, AppLovin...), to see which networks pay best.
+
+        group_by: any of ad_source, ad_source_instance, mediation_group, plus the dimensions of
+          get_admob_earnings (default ["ad_source"]). Dates default to the last 7 full days."""
+        start_default, end_default = default_range(7)
+        start = parse_date(start_date, start_default)
+        end = parse_date(end_date, end_default if not start_date else max(start, end_default))
+        return admob.report(
+            "mediation", start, end, [g.upper() for g in (group_by or ["ad_source"])],
+            app_ids=admob.resolve_app_ids(apps), countries=countries, max_rows=max_rows,
+        )
+
+    @tool()
+    def get_admob_overview(days: int = 7) -> dict:
+        """Ad revenue trend for every app: earnings, impressions and eCPM for the last `days` full days
+        compared with the `days` before that, biggest earners first."""
+        cur_start, cur_end = default_range(days)
+        prev_end = cur_start - timedelta(days=1)
+        prev_start = prev_end - timedelta(days=days - 1)
+        cur = admob.report("network", cur_start, cur_end, ["APP"], metrics=["ESTIMATED_EARNINGS", "IMPRESSIONS", "CLICKS"])
+        prev = admob.report("network", prev_start, prev_end, ["APP"], metrics=["ESTIMATED_EARNINGS", "IMPRESSIONS", "CLICKS"])
+        prev_by_app = {r.get("app"): r for r in prev["rows"]}
+        apps = []
+        for r in cur["rows"]:
+            p = prev_by_app.get(r.get("app"), {})
+            now, before = r.get("estimated_earnings") or 0.0, p.get("estimated_earnings") or 0.0
+            apps.append({
+                "app": r.get("app"),
+                "name": r.get("app_name"),
+                "earnings": round(now, 2),
+                "previous_earnings": round(before, 2),
+                "change_percent": round((now - before) / before * 100, 1) if before else None,
+                "impressions": r.get("impressions"),
+                "ecpm": r.get("ecpm"),
+            })
+        return {
+            "currency": cur["currency"],
+            "period": {"start": cur["start_date"], "end": cur["end_date"]},
+            "previous_period": {"start": prev["start_date"], "end": prev["end_date"]},
+            "total_earnings": cur["totals"].get("estimated_earnings", 0),
+            "previous_total_earnings": prev["totals"].get("estimated_earnings", 0),
+            "apps": apps,
+        }
 
 
 def build_from_settings(settings: Settings | None = None) -> MCPServer:
     settings = settings or Settings.from_env()
     http = GoogleHttp(provider_from_settings(settings.credentials_file), timeout=settings.timeout)
-    return build_server(PublisherClient(http), ReportingClient(http), ReportsBucket(http, settings.reports_bucket))
+    admob_http = GoogleHttp(
+        AuthorizedUserFileProvider(settings.admob_token_file),
+        timeout=settings.timeout,
+        scopes=ADMOB_SCOPES,
+        setup_hint="Run `uv run playpulse admob-login` once in a terminal (README: 'Connect AdMob'), then restart Claude.",
+    )
+    return build_server(
+        PublisherClient(http),
+        ReportingClient(http),
+        ReportsBucket(http, settings.reports_bucket),
+        AdMobClient(admob_http, settings.admob_publisher_id),
+    )
 
 
-def main() -> None:
-    build_from_settings().run("stdio")
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="playpulse", description="Play Pulse MCP server (stdio).")
+    sub = parser.add_subparsers(dest="command")
+    login = sub.add_parser("admob-login", help="Sign in to AdMob in your browser and save the token.")
+    login.add_argument("--client-secrets", help="OAuth client JSON (Desktop app). Default: $PLAYPULSE_ADMOB_CLIENT_SECRETS")
+    login.add_argument("--no-browser", action="store_true", help="Print the sign-in URL instead of opening a browser.")
+    args = parser.parse_args(argv)
+
+    settings = Settings.from_env()
+    if args.command == "admob-login":
+        from playpulse.auth import admob_login
+
+        secrets = args.client_secrets or settings.admob_client_secrets
+        if not secrets:
+            parser.error("pass --client-secrets PATH or set PLAYPULSE_ADMOB_CLIENT_SECRETS")
+        path = admob_login(secrets, settings.admob_token_file, open_browser=not args.no_browser)
+        print(f"AdMob sign-in saved to {path}. Restart Claude to use the AdMob tools.", file=sys.stderr)
+        return
+    build_from_settings(settings).run("stdio")
 
 
 if __name__ == "__main__":

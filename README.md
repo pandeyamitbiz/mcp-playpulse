@@ -1,15 +1,16 @@
 # Play Pulse
 
-Play Pulse is an [MCP](https://modelcontextprotocol.io) server that brings your Google Play Console data into Claude: reviews, store listings, release tracks, Android vitals (crash and ANR rates), installs and earnings. Ask things like:
+Play Pulse is an [MCP](https://modelcontextprotocol.io) server that brings your Google Play Console and AdMob data into Claude: reviews, store listings, release tracks, Android vitals (crash and ANR rates), installs, Play earnings and AdMob ad revenue. Ask things like:
 
 - "Which of my apps are over Play's crash threshold right now?"
 - "Did version 42 of com.example.app crash more than 41? Show me the top crash and its stack trace."
 - "Summarise this week's 1 and 2 star reviews for my apps."
 - "How many installs did I get last month, by country? What did I earn in November?"
+- "How did my ad revenue change this week? Which app and country have the best eCPM?"
 
-It is read-only. It never commits edits, replies to reviews or changes anything in Play Console.
+It is read-only. It never commits edits, replies to reviews or changes anything in Play Console or AdMob.
 
-This first version covers Play Console and runs locally over stdio. AdMob earnings, Firebase / GA4 analytics and ASO are planned next.
+It runs locally over stdio. Firebase / GA4 analytics and ASO are planned next.
 
 ## Tools
 
@@ -27,6 +28,10 @@ This first version covers Play Console and runs locally over stdio. AdMob earnin
 | `get_installs` | Cloud Storage reports | Daily installs / uninstalls / upgrades / active installs by month, overall or by country, version, device and more |
 | `get_earnings` | Cloud Storage reports | A month's earnings by app, transaction type, country and product |
 | `list_report_files` | Cloud Storage reports | What report files exist in your bucket |
+| `admob_list_apps` | AdMob API | AdMob apps (app id, name, linked package name) and optionally ad units |
+| `get_admob_overview` | AdMob API | Ad earnings, impressions and eCPM per app for the last N days vs the N days before |
+| `get_admob_earnings` | AdMob API | Network report: earnings, impressions, clicks, eCPM, match rate, show rate, grouped by any of date / week / month, app, ad unit, country, format, platform, app version, OS version, SDK version. Filter by app (id or package name), country, ad unit |
+| `get_admob_mediation_report` | AdMob API | Mediation report: earnings, impressions and observed eCPM per ad source, ad source instance or mediation group |
 
 ### Data freshness and limits
 
@@ -34,6 +39,7 @@ This first version covers Play Console and runs locally over stdio. AdMob earnin
 - **Reviews**: Google's API only returns reviews created or edited in the last 7 days.
 - **Installs** files are monthly, with daily rows, and land in the bucket a few days late.
 - **Earnings** for a month appear early in the following month (usually by the 5th).
+- **AdMob** numbers for the last day or two are estimates and can still change. Reports default to the last 7 full days. AdMob allows 900 report requests a minute per Cloud project; Play Pulse retries automatically when it hits a rate limit.
 - **Pre-launch reports** (the automated tests Play runs on uploads before review) are not available through any API, so a build Play rejected before it reached users will not show up in vitals. Vitals from your testing tracks do show with `get_vitals_by_version(testers_only=True)`.
 
 ## Setup
@@ -77,7 +83,25 @@ cd mcp-playpulse
 uv sync
 ```
 
-### 6. Connect it to Claude
+### 6. Connect AdMob (optional)
+
+The AdMob API does not accept service accounts, so AdMob uses a one-time Google sign-in with the account that owns your AdMob apps. You can use the same Cloud project as above.
+
+1. In the Cloud console, enable the **AdMob API** (APIs & Services > Library).
+2. Open **Google Auth Platform** (APIs & Services > OAuth consent screen). If asked, set it up with any app name and your email, audience **External**.
+3. Under **Audience**, click **Publish app** so the status is **In production**. In "Testing" status Google expires the sign-in after 7 days. You don't need Google verification for your own use; you'll see an "unverified app" warning when signing in, which you can continue past.
+4. Under **Clients**, create an OAuth client of type **Desktop app** and download its JSON, for example to `C:\Users\you\.playpulse\admob-client.json`.
+5. Sign in once from the repo folder:
+
+   ```bash
+   uv run playpulse admob-login --client-secrets /path/to/admob-client.json
+   ```
+
+   A browser window opens. Pick the Google account that owns your AdMob apps and allow "See your AdMob data". The token is saved to `~/.playpulse/admob-token.json` (change with `PLAYPULSE_ADMOB_TOKEN`). Keep that file private.
+
+If you have more than one AdMob account, set `PLAYPULSE_ADMOB_PUBLISHER_ID` (for example `pub-1234567890123456`); otherwise the first one is used.
+
+### 7. Connect it to Claude
 
 Play Pulse reads two environment variables:
 
@@ -85,6 +109,9 @@ Play Pulse reads two environment variables:
 | --- | --- |
 | `PLAYPULSE_CREDENTIALS` | Path to the service account JSON key. If unset, `GOOGLE_APPLICATION_CREDENTIALS` or Application Default Credentials are used. |
 | `PLAYPULSE_REPORTS_BUCKET` | Your `pubsite_prod_rev_...` bucket (a `gs://` prefix is fine). Only needed for installs and earnings. |
+| `PLAYPULSE_ADMOB_TOKEN` | Optional. Where `admob-login` saved the AdMob token. Default `~/.playpulse/admob-token.json`. |
+| `PLAYPULSE_ADMOB_PUBLISHER_ID` | Optional. Which AdMob account to use if you have several. |
+| `PLAYPULSE_ADMOB_CLIENT_SECRETS` | Optional. OAuth client JSON for `admob-login`, instead of `--client-secrets`. |
 
 **Claude Code**
 
@@ -112,7 +139,7 @@ claude mcp add playpulse \
 }
 ```
 
-Then ask Claude "List my Play apps" to check it works. If something is misconfigured, the tool error says what to fix (missing key, API not enabled, permission not granted, bucket not set).
+Then ask Claude "List my Play apps" and "Show my AdMob earnings for last week" to check it works. If something is misconfigured, the tool error says what to fix (missing key, API not enabled, permission not granted, bucket not set, AdMob not signed in).
 
 ## Development
 
@@ -129,5 +156,6 @@ Code layout (`src/playpulse/`):
 - `publisher.py`: Android Publisher API (reviews, listings, tracks)
 - `reporting.py`: Play Developer Reporting API (vitals, error clusters)
 - `reports.py`: Cloud Storage report files (installs, earnings CSVs)
+- `admob.py`: AdMob API (apps, ad units, network and mediation reports)
 - `google_http.py`: authorized HTTP client with readable errors
-- `auth.py`: pluggable credentials. A hosted version can swap the service account for per-user OAuth by adding a `CredentialsProvider`.
+- `auth.py`: pluggable credentials: service account for Play, saved OAuth sign-in for AdMob. A hosted version can swap in per-user OAuth by adding a `CredentialsProvider`.
