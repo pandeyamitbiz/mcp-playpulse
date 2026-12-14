@@ -1,0 +1,31 @@
+[project]
+name = "playpulse"
+version = "0.1.0"
+description = "Play Pulse: an MCP server that brings Google Play Console data (reviews, listings, vitals, installs, earnings) into Claude."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=2.3,<3",
+    "google-auth>=2.30",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "responses>=0.25",
+    "anyio>=4",
+]
+
+[project.scripts]
+playpulse = "playpulse.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/playpulse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
