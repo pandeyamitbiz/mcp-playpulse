@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import time
+from typing import Any, Sequence
 
 import requests
 from google.auth.transport.requests import AuthorizedSession
@@ -27,29 +28,54 @@ _HINTS = {
 
 
 class GoogleHttp:
-    def __init__(self, provider: CredentialsProvider, timeout: float = 60.0, session: requests.Session | None = None):
+    #: Status codes worth retrying: rate limits and transient server errors.
+    RETRY_STATUSES = (429, 500, 502, 503, 504)
+
+    def __init__(
+        self,
+        provider: CredentialsProvider,
+        timeout: float = 60.0,
+        session: requests.Session | None = None,
+        scopes: Sequence[str] = ALL_SCOPES,
+        max_retries: int = 3,
+        backoff: float = 2.0,
+        setup_hint: str = "Set PLAYPULSE_CREDENTIALS to the path of your service account JSON key. See the README for setup.",
+    ):
         self._provider = provider
         self._timeout = timeout
         self._session = session
+        self._scopes = tuple(scopes)
+        self._max_retries = max_retries
+        self._backoff = backoff
+        self._setup_hint = setup_hint
 
     @property
     def session(self) -> requests.Session:
         if self._session is None:
             try:
-                creds = self._provider.get_credentials(ALL_SCOPES)
+                creds = self._provider.get_credentials(self._scopes)
+            except PlayPulseError:
+                raise
             except Exception as exc:  # missing file, bad JSON, no ADC configured...
-                raise PlayPulseError(
-                    f"Could not load Google credentials ({exc}). Set PLAYPULSE_CREDENTIALS to the path of "
-                    "your service account JSON key. See the README for setup."
-                ) from exc
+                raise PlayPulseError(f"Could not load Google credentials ({exc}). {self._setup_hint}") from exc
             self._session = AuthorizedSession(creds)
         return self._session
 
     def request(self, method: str, url: str, *, params: dict | None = None, json: Any = None, raw: bool = False) -> Any:
-        try:
-            resp = self.session.request(method, url, params=params, json=json, timeout=self._timeout)
-        except requests.RequestException as exc:
-            raise PlayPulseError(f"Could not reach Google ({exc.__class__.__name__}: {exc}).") from exc
+        session = self.session
+        attempt = 0
+        while True:
+            try:
+                resp = session.request(method, url, params=params, json=json, timeout=self._timeout)
+            except requests.RequestException as exc:
+                raise PlayPulseError(f"Could not reach Google ({exc.__class__.__name__}: {exc}).") from exc
+            if resp.status_code in self.RETRY_STATUSES and attempt < self._max_retries:
+                attempt += 1
+                retry_after = resp.headers.get("Retry-After", "")
+                delay = float(retry_after) if retry_after.isdigit() else self._backoff * (2 ** (attempt - 1))
+                time.sleep(min(delay, 30.0))
+                continue
+            break
         if resp.status_code >= 400:
             raise PlayPulseError(_describe_error(resp))
         if raw:

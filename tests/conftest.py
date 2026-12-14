@@ -24,7 +24,7 @@ def mocked():
 
 @pytest.fixture
 def http():
-    return GoogleHttp(_NoCreds(), session=requests.Session())
+    return GoogleHttp(_NoCreds(), session=requests.Session(), backoff=0)
 
 
 @pytest.fixture
